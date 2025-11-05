@@ -1,0 +1,198 @@
+package com.vishwakarma.vlauncher.search.algorithms
+
+import android.content.Context
+import com.vishwakarma.vlauncher.preferences.PreferenceManager
+import com.vishwakarma.vlauncher.preferences2.PreferenceManager2
+import com.vishwakarma.vlauncher.search.adapter.SearchLinksTarget
+import com.vishwakarma.vlauncher.search.adapter.SearchTargetCompat
+import com.vishwakarma.vlauncher.search.adapter.SearchTargetFactory
+import com.vishwakarma.vlauncher.search.algorithms.engine.ActionsSectionBuilder
+import com.vishwakarma.vlauncher.search.algorithms.engine.AppsAndShortcutsSectionBuilder
+import com.vishwakarma.vlauncher.search.algorithms.engine.CalculationSectionBuilder
+import com.vishwakarma.vlauncher.search.algorithms.engine.ContactsSectionBuilder
+import com.vishwakarma.vlauncher.search.algorithms.engine.EmptyStateSectionBuilder
+import com.vishwakarma.vlauncher.search.algorithms.engine.FilesSectionBuilder
+import com.vishwakarma.vlauncher.search.algorithms.engine.HistorySectionBuilder
+import com.vishwakarma.vlauncher.search.algorithms.engine.SearchProvider
+import com.vishwakarma.vlauncher.search.algorithms.engine.SearchResult
+import com.vishwakarma.vlauncher.search.algorithms.engine.SearchSettingsSectionBuilder
+import com.vishwakarma.vlauncher.search.algorithms.engine.SectionBuilder
+import com.vishwakarma.vlauncher.search.algorithms.engine.SettingsSectionBuilder
+import com.vishwakarma.vlauncher.search.algorithms.engine.WebSuggestionsSectionBuilder
+import com.vishwakarma.vlauncher.search.algorithms.engine.provider.CalculatorSearchProvider
+import com.vishwakarma.vlauncher.search.algorithms.engine.provider.ContactsSearchProvider
+import com.vishwakarma.vlauncher.search.algorithms.engine.provider.FileSearchProvider
+import com.vishwakarma.vlauncher.search.algorithms.engine.provider.HistorySearchProvider
+import com.vishwakarma.vlauncher.search.algorithms.engine.provider.SettingsSearchProvider
+import com.vishwakarma.vlauncher.search.algorithms.engine.provider.ShortcutSearchProvider
+import com.vishwakarma.vlauncher.search.algorithms.engine.provider.apps.AppSearchProvider
+import com.vishwakarma.vlauncher.search.algorithms.engine.provider.web.CustomWebSearchProvider
+import com.vishwakarma.vlauncher.search.algorithms.engine.provider.web.WebSuggestionProvider
+import com.android.launcher3.LauncherAppState
+import com.android.launcher3.R
+import com.android.launcher3.allapps.BaseAllAppsAdapter
+import com.android.launcher3.search.SearchCallback
+import com.patrykmichalik.opto.core.firstBlocking
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.firstOrNull
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+class VishwakarmaLocalSearchAlgorithm(context: Context) : VishwakarmaSearchAlgorithm(context) {
+
+    private val appState = LauncherAppState.getInstance(context)
+
+    private val coroutineScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private var currentJob: Job? = null
+
+    private val appSearchProvider = AppSearchProvider
+    private val shortcutSearchProvider = ShortcutSearchProvider
+    private val historySearchProvider = HistorySearchProvider
+
+    private val searchProviders: List<SearchProvider> = listOf(
+        SettingsSearchProvider,
+        FileSearchProvider,
+        ContactsSearchProvider,
+        WebSuggestionProvider,
+    )
+
+    override fun doSearch(query: String, callback: SearchCallback<BaseAllAppsAdapter.AdapterItem>) {
+        appState.model.enqueueModelUpdateTask { _, _, apps ->
+            val appResults = appSearchProvider.search(context, query, apps)
+            val shortcutResults = shortcutSearchProvider.search(context, appResults)
+
+            currentJob?.cancel()
+            currentJob = coroutineScope.launch {
+                val nonAppProvidersFlow = combine(
+                    searchProviders.map { it.search(context, query) },
+                ) { resultsArray ->
+                    resultsArray.toList().flatten()
+                }
+
+                nonAppProvidersFlow.collect { nonAppResults ->
+                    val calcResult = CalculatorSearchProvider.search(context, query)
+                        .firstOrNull()
+
+                    val allResults = appResults + shortcutResults + (calcResult ?: emptyList()) + nonAppResults + generateActionResults(query)
+
+                    val searchTargets = translateToSearchTargets(allResults)
+                    val adapterItems = transformSearchResults(searchTargets)
+                    withContext(Dispatchers.Main) {
+                        callback.onSearchResult(query, ArrayList(adapterItems))
+                    }
+                }
+            }
+        }
+    }
+
+    override fun doZeroStateSearch(callback: SearchCallback<BaseAllAppsAdapter.AdapterItem>) {
+        currentJob?.cancel()
+        currentJob = coroutineScope.launch {
+            val prefs = PreferenceManager.getInstance(context)
+            val prefs2 = PreferenceManager2.getInstance(context)
+
+            val historyEnabled = prefs.searchResulRecentSuggestion.get()
+            val maxHistory = prefs2.maxRecentResultCount.firstBlocking()
+
+            val historyResults = if (historyEnabled) {
+                historySearchProvider.getRecentKeywords(context, maxHistory)
+            } else {
+                emptyList()
+            }
+
+            val resultsToTranslate = if (historyResults.isNotEmpty()) {
+                historyResults + listOf(SearchResult.Action.SearchSettings)
+            } else {
+                listOf(
+                    if (historyEnabled) {
+                        // State A: No History
+                        SearchResult.Action.EmptyState(
+                            titleRes = R.string.search_empty_state_title,
+                            subtitleRes = R.string.search_empty_state_no_history_subtitle,
+                        )
+                    } else {
+                        // State B: History Disabled
+                        SearchResult.Action.EmptyState(
+                            titleRes = R.string.search_empty_state_title,
+                            subtitleRes = R.string.search_empty_state_history_disabled_subtitle,
+                        )
+                    },
+                    SearchResult.Action.SearchSettings,
+                )
+            }
+
+            val searchTargets = translateToSearchTargets(resultsToTranslate)
+            val adapterItems = transformSearchResults(searchTargets)
+            withContext(Dispatchers.Main) {
+                callback.onSearchResult("", ArrayList(adapterItems))
+            }
+        }
+    }
+
+    override fun cancel(interruptActiveRequests: Boolean) {
+        currentJob?.cancel()
+    }
+
+    private fun generateActionResults(query: String): List<SearchResult.Action> {
+        val actions = mutableListOf<SearchResult.Action>()
+        val prefs = PreferenceManager.getInstance(context)
+        val prefs2 = PreferenceManager2.getInstance(context)
+
+        if (prefs.searchResultStartPageSuggestion.get()) {
+            val provider = prefs2.webSuggestionProvider.firstBlocking()
+            val webProvider = provider.configure(context)
+
+            val providerName = if (webProvider is CustomWebSearchProvider) {
+                webProvider.getDisplayName()
+            } else {
+                context.getString(webProvider.label)
+            }
+
+            actions.add(
+                SearchResult.Action.WebSearch(
+                    query = query,
+                    providerName = providerName,
+                    searchUrl = webProvider.getSearchUrl(query),
+                    providerIconRes = webProvider.iconRes,
+                    tintIcon = webProvider is CustomWebSearchProvider,
+                ),
+            )
+        }
+
+        if (SearchLinksTarget.resolveMarketSearchActivity(context) != null) {
+            actions.add(SearchResult.Action.MarketSearch(query = query))
+        }
+
+        actions.add(SearchResult.Action.SearchSettings)
+
+        return actions
+    }
+
+    private val sectionBuilders: List<SectionBuilder> = listOf(
+        AppsAndShortcutsSectionBuilder,
+        CalculationSectionBuilder,
+        WebSuggestionsSectionBuilder,
+        ContactsSectionBuilder,
+        FilesSectionBuilder,
+        SettingsSectionBuilder,
+        HistorySectionBuilder,
+        ActionsSectionBuilder,
+        EmptyStateSectionBuilder,
+        SearchSettingsSectionBuilder,
+    )
+
+    private fun translateToSearchTargets(
+        results: List<SearchResult>,
+    ): List<SearchTargetCompat> {
+        val factory = SearchTargetFactory(context)
+
+        // The new function is just a flatMap. It's declarative and beautiful.
+        return sectionBuilders.flatMap { builder ->
+            builder.build(context, factory, results)
+        }
+    }
+}
